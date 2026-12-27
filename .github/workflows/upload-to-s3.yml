@@ -1,0 +1,187 @@
+name: Upload Repository Path to S3
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "AWS GitHub Environment containing the upload role"
+        required: true
+        type: string
+        default: dev
+
+      source_repository:
+        description: "GitHub source repository in owner/repository format"
+        required: true
+        type: string
+
+      source_ref:
+        description: "Branch or commit to upload"
+        required: true
+        type: string
+        default: main
+
+      source_path:
+        description: "Directory inside the source repository"
+        required: true
+        type: string
+        default: "."
+
+      s3_bucket:
+        description: "Destination S3 bucket"
+        required: true
+        type: string
+
+      s3_path:
+        description: "Destination path inside the S3 bucket"
+        required: true
+        type: string
+
+      delete_stale:
+        description: "Delete destination objects not present in the source directory"
+        required: false
+        type: boolean
+        default: false
+
+      yaml_only:
+        description: "Limit upload and deletion to .yaml and .yml files"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Validate upload parameters
+        env:
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          SOURCE_PATH: ${{ inputs.source_path }}
+          S3_BUCKET: ${{ inputs.s3_bucket }}
+          S3_PATH: ${{ inputs.s3_path }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::source_repository must use owner/repository format."
+            exit 1
+          fi
+
+          if [[ ! "$S3_BUCKET" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ || "$S3_BUCKET" == *..* ]]; then
+            echo "::error::s3_bucket is not a valid bucket name."
+            exit 1
+          fi
+
+          validate_relative_path() {
+            local path_name="$1"
+            local path_value="$2"
+            local allow_current_directory="$3"
+
+            if [[ "$path_value" == "." && "$allow_current_directory" == "true" ]]; then
+              return
+            fi
+
+            if [[ -z "$path_value" || "$path_value" == /* || "$path_value" == */ ]]; then
+              echo "::error::${path_name} must be a non-empty relative path without a trailing slash."
+              exit 1
+            fi
+
+            IFS='/' read -r -a path_parts <<< "$path_value"
+            for part in "${path_parts[@]}"; do
+              if [[ -z "$part" || "$part" == "." || "$part" == ".." ]]; then
+                echo "::error::${path_name} contains an invalid path segment."
+                exit 1
+              fi
+            done
+          }
+
+          validate_relative_path source_path "$SOURCE_PATH" true
+          validate_relative_path s3_path "$S3_PATH" false
+
+      - name: Checkout source repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.source_ref }}
+          path: source
+          token: ${{ secrets.SOURCE_REPOSITORY_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Validate source directory
+        env:
+          SOURCE_PATH: ${{ inputs.source_path }}
+          YAML_ONLY: ${{ inputs.yaml_only }}
+        run: |
+          set -euo pipefail
+
+          source_root="$(realpath -e source)"
+          if ! source_directory="$(realpath -e "source/${SOURCE_PATH}")" || [[ ! -d "$source_directory" ]]; then
+            echo "::error::source_path does not identify a directory in the checked-out repository."
+            exit 1
+          fi
+
+          case "$source_directory" in
+            "$source_root"|"$source_root"/*) ;;
+            *)
+              echo "::error::source_path resolves outside the checked-out repository."
+              exit 1
+              ;;
+          esac
+
+          if [[ "$YAML_ONLY" == "true" ]]; then
+            if ! find "$source_directory" -type f \
+              \( -name "*.yaml" -o -name "*.yml" \) \
+              ! -path "$source_directory/.git/*" \
+              ! -path "$source_directory/.github/*" \
+              -print -quit | grep -q .; then
+              echo "::error::No YAML files found in source_path."
+              exit 1
+            fi
+          elif ! find "$source_directory" -type f \
+            ! -path "$source_directory/.git/*" \
+            ! -path "$source_directory/.github/*" \
+            -print -quit | grep -q .; then
+            echo "::error::source_path contains no files to upload."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Sync source directory to S3
+        env:
+          SOURCE_PATH: ${{ inputs.source_path }}
+          S3_BUCKET: ${{ inputs.s3_bucket }}
+          S3_PATH: ${{ inputs.s3_path }}
+          DELETE_STALE: ${{ inputs.delete_stale }}
+          YAML_ONLY: ${{ inputs.yaml_only }}
+        run: |
+          set -euo pipefail
+
+          source_directory="$(realpath -e "source/${SOURCE_PATH}")"
+          sync_args=(--only-show-errors)
+
+          if [[ "$YAML_ONLY" == "true" ]]; then
+            sync_args+=(--exclude "*" --include "*.yaml" --include "*.yml")
+          fi
+
+          sync_args+=(--exclude ".git/*" --exclude ".github/*")
+
+          if [[ "$DELETE_STALE" == "true" ]]; then
+            sync_args+=(--delete)
+          fi
+
+          aws s3 sync \
+            "${source_directory%/}/" \
+            "s3://${S3_BUCKET}/${S3_PATH}/" \
+            "${sync_args[@]}"
