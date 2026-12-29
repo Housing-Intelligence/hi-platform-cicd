@@ -32,6 +32,12 @@ on:
         required: false
         type: string
 
+      state_key_suffix:
+        description: "Optional state-key suffix for an independently managed Terraform stack"
+        required: false
+        type: string
+        default: ""
+
       # Optional: Used to select a template from hi-templates.
       template_name:
         description: "Template name, e.g. dev-mintest"
@@ -187,9 +193,19 @@ jobs:
         working-directory: target/${{ inputs.terraform_directory }}
         env:
           PARAMETERS_JSON: ${{ inputs.parameters_json }}
+          STATE_KEY_SUFFIX: ${{ inputs.state_key_suffix }}
         run: |
           backend_key="${{ inputs.target_repository }}/${{ inputs.environment }}/terraform.tfstate"
-          
+
+          if [[ -n "$STATE_KEY_SUFFIX" ]]; then
+            if [[ ! "$STATE_KEY_SUFFIX" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+              echo "Error: state_key_suffix may contain only letters, digits, and hyphens."
+              exit 1
+            fi
+
+            backend_key="${{ inputs.target_repository }}/${{ inputs.environment }}/${STATE_KEY_SUFFIX}/terraform.tfstate"
+          fi
+
           if [[ "${{ inputs.target_repository }}" == "Housing-Intelligence/hi-app-terraforms" ]]; then
             workspace=$(echo "$PARAMETERS_JSON" | jq -r '.workspace')
             backend_key="${{ inputs.target_repository }}/${{ inputs.environment }}/${{ inputs.infra_name}}/${workspace}/terraform.tfstate"
