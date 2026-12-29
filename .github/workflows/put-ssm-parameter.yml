@@ -1,0 +1,105 @@
+name: Put SSM Parameter
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "AWS GitHub Environment"
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+
+      parameter_name:
+        description: "SSM Parameter Store name or path"
+        required: true
+        type: string
+
+      parameter_type:
+        description: "Use SecureString for sensitive values"
+        required: true
+        type: choice
+        options:
+          - String
+          - SecureString
+        default: SecureString
+
+      parameter_value:
+        description: "Non-sensitive value for String only. Leave blank for SecureString."
+        required: false
+        type: string
+
+jobs:
+  put-ssm-parameter:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ${{ inputs.environment }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Check AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Put SSM parameter
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          PARAMETER_NAME: ${{ inputs.parameter_name }}
+          PARAMETER_TYPE: ${{ inputs.parameter_type }}
+          INPUT_PARAMETER_VALUE: ${{ inputs.parameter_value }}
+          SSM_PARAMETER_VALUE: ${{ secrets.SSM_PARAMETER_VALUE }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$PARAMETER_NAME" ]]; then
+            echo "::error::parameter_name is required."
+            exit 1
+          fi
+
+          if [[ "$PARAMETER_TYPE" == "SecureString" ]]; then
+            if [[ -n "$INPUT_PARAMETER_VALUE" ]]; then
+              echo "::error::Do not enter SecureString values as workflow inputs. Leave parameter_value blank and set the environment secret SSM_PARAMETER_VALUE."
+              exit 1
+            fi
+
+            if [[ -z "$SSM_PARAMETER_VALUE" ]]; then
+              echo "::error::SSM_PARAMETER_VALUE is not set in the selected GitHub Environment."
+              exit 1
+            fi
+
+            parameter_value="$SSM_PARAMETER_VALUE"
+          else
+            if [[ -z "$INPUT_PARAMETER_VALUE" ]]; then
+              echo "::error::parameter_value is required for String parameters."
+              exit 1
+            fi
+
+            parameter_value="$INPUT_PARAMETER_VALUE"
+          fi
+
+          value_file="$(mktemp)"
+          trap 'rm -f "$value_file"' EXIT
+          chmod 600 "$value_file"
+          printf '%s' "$parameter_value" > "$value_file"
+          unset parameter_value INPUT_PARAMETER_VALUE SSM_PARAMETER_VALUE
+
+          version="$(aws ssm put-parameter \
+            --name "$PARAMETER_NAME" \
+            --value "file://${value_file}" \
+            --type "$PARAMETER_TYPE" \
+            --overwrite \
+            --region "$AWS_REGION" \
+            --query Version \
+            --output text)"
+
+          echo "Stored SSM parameter ${PARAMETER_NAME} as ${PARAMETER_TYPE} (version ${version})."
