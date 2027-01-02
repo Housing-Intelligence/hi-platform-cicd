@@ -1,4 +1,5 @@
 name: Run Terraform
+run-name: Terraform deployment ${{ inputs.dispatch_id || github.run_id }}
 
 on:
   workflow_dispatch:
@@ -48,6 +49,11 @@ on:
         description: "Terraform operation to perform, e.g. apply or destroy"
         default: "apply"
         required: true
+        type: string
+
+      dispatch_id:
+        description: "Airflow identifier used to monitor this Terraform run"
+        required: false
         type: string
 
 jobs:
